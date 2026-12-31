@@ -1,0 +1,9 @@
+[package]
+name = "postgres-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[test]]
+name = "client"
+path = "client.rs"
