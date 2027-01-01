@@ -1,6 +1,10 @@
 # A client for PostgreSQL.
 
-package {}
+package {
+  uses: {
+    tls: "https://github.com/faun-lang/tls/releases/download/v0.1.0/6cS9aAfgYs7i3By57wedZxQES9sYwhmnJVaMA592xhCW.tar.zst",
+  },
+}
 
 import connection {Connection, Event, Failure, Outcome, SendError, StatementError}
 import database {
@@ -9,7 +13,9 @@ import database {
 import message {Credentials, ServerError, Status.*}
 import row {Row, RowError, nullable}
 import scram {Nonce}
+import tls {ServerName, Trust, mozilla_trust, CertificateError, Failure: TlsFailure}
 import value {Value.*}
+import wire {Encryption}
 
 export {
   # Over the network
@@ -19,6 +25,13 @@ export {
   Database,
   QueryError,
   ServerError,
+  # Encryption
+  Encryption,
+  ServerName,
+  Trust,
+  mozilla_trust,
+  CertificateError,
+  TlsFailure,
   # What is sent and what comes back
   Value.*,
   Row,

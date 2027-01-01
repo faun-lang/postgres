@@ -1,0 +1,95 @@
+# What a connection's messages travel over: its stream, as they are or encrypted.
+
+import faun.host {Host, TcpStream, both!, with_shared!}
+import message {request_encryption}
+import tls {
+  TlsSession,
+  with_tls!,
+  ServerName,
+  Trust,
+  HandshakeError,
+  TlsWriteError,
+  Failure: TlsFailure,
+}
+
+export {Wire.*, Encryption, with_encryption!}
+
+# Whether connections are encrypted. With `Encrypted`, the server first has to prove
+# that it has the name, by a certificate that an authority in `trust` stands for. With
+# `Unencrypted`, anyone on the network between can read and change the queries and the
+# results.
+Encryption = [Unencrypted, Encrypted({name: ServerName, trust: Trust})]
+
+WireError = [
+  EncryptionFailed(TlsFailure),
+  NoEntropy,
+  Reset,
+  TimedOut,
+  BrokenPipe,
+  Stalled,
+  Stopped,
+  Other(Nat),
+]
+
+wire_error : HandshakeError -> WireError
+wire_error(Failed(failure)) -> EncryptionFailed(failure)
+wire_error(NoEntropy) -> NoEntropy
+wire_error(Reset) -> Reset
+wire_error(TimedOut) -> TimedOut
+wire_error(BrokenPipe) -> BrokenPipe
+wire_error(Stalled) -> Stalled
+wire_error(Stopped) -> Stopped
+wire_error(Other(number)) -> Other(number)
+
+# The methods are those of a `TcpStream`, and each is passed the stream.
+Wire : [Plain, Sealed(TlsSession)].(
+  read_some! : (Wire, TcpStream, Nat) => Result([Data(List(U8)), End], WireError)
+  read_some!(Plain, stream, count) -> Ok(stream.read_some!(count)?)
+  read_some!(Sealed(tls), stream, count) -> tls.read_some!(stream, count) is (
+    # No result ends with the stream, so who ended it makes no difference.
+    Error(Failed(Truncated)) then Ok(End)
+    Error(error) then Error(wire_error(error))
+    Ok(chunk) then Ok(chunk)
+  )
+
+  write_pieces! : (Wire, TcpStream, List(List(U8))) => Result({}, TlsWriteError)
+  write_pieces!(Plain, stream, pieces) -> stream.write_pieces!(pieces)
+  write_pieces!(Sealed(tls), stream, pieces) -> tls.write_pieces!(stream, pieces)
+)
+
+# Encrypts the stream, on which nothing was sent yet, and calls the function with it.
+# Fails if that takes longer than the limit, which does not count the function's own
+# time.
+with_encryption! : (
+  Host, TcpStream, Duration, {name: ServerName, trust: Trust}, Wire => r
+) => Result(r, _)
+with_encryption!(host, stream, limit, {name, trust}, use!) -> (
+  (ended, _) = with_shared!(False, |is_encrypted| both!(
+    |_| (
+      ask!(stream)?
+      settings = {name, trust, protocols: ["postgresql"]}
+      with_tls!(host, stream, settings, |tls| (
+        is_encrypted.change!(|_| (True, {}))
+        use!(Sealed(tls))
+      )).map_error(wire_error)
+    ),
+    |_| host.monotonic_clock.within!(limit, |_| is_encrypted.change_when!(|done|
+      (done, if done then Ok({}) else Error(NotYet))
+    )).map_error(|error| if error is TimedOut then TimedOut else Stopped),
+  ))
+  ended.map(|(result, _)| result)
+)
+
+# Asks the server to encrypt. Reads only the byte that it replies with, so that whatever
+# someone else may have put after it is taken for a part of the handshake, which then
+# fails.
+ask! : TcpStream => Result({}, _)
+ask!(stream) -> (
+  stream.write!(request_encryption)?
+  stream.read_some!(1)? is (
+    Data(['S']) then Ok({})
+    Data(['N']) then Error(EncryptionRefused)
+    Data(_) then Error(Disconnected(Malformed))
+    End then Error(Disconnected(Truncated))
+  )
+)

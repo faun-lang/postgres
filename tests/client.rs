@@ -1,8 +1,12 @@
 //! The PostgreSQL library's connections and transactions, against a server that does what
 //! a test needs. The library's own expectations repeat a conversation with a real one.
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +18,7 @@ fn message(kind: u8, content: &[u8]) -> Vec<u8> {
     [&[kind], &size.to_be_bytes()[..], content].concat()
 }
 
-fn read_content(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+fn read_content(stream: &mut impl Read) -> std::io::Result<Vec<u8>> {
     let mut size = [0; 4];
     stream.read_exact(&mut size)?;
     let mut content = vec![0; usize::try_from(u32::from_be_bytes(size)).unwrap() - 4];
@@ -42,27 +46,83 @@ fn bound_values(content: &[u8]) -> Vec<Vec<u8>> {
     values
 }
 
-fn serve() -> (u16, Log) {
+/// Has a thread converse with each client, and returns the port.
+fn listen(
+    respond: impl Fn(TcpStream, usize) -> std::io::Result<()> + Send + Sync + 'static,
+) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let log = Log::default();
-    let shared = log.clone();
+    let respond = Arc::new(respond);
     std::thread::spawn(move || {
         for (connection, stream) in listener.incoming().enumerate() {
-            shared.lock().unwrap().push(Vec::new());
-            let log = shared.clone();
+            let respond = respond.clone();
             std::thread::spawn(move || {
                 // A client that has left ends the connection.
-                let _ = converse(stream.unwrap(), connection, &log);
+                let _ = respond(stream.unwrap(), connection);
             });
         }
+    });
+    port
+}
+
+fn serve() -> (u16, Log) {
+    let log = Log::default();
+    let shared = log.clone();
+    let port = listen(move |stream, connection| {
+        {
+            let mut log = shared.lock().unwrap();
+            let size = log.len().max(connection + 1);
+            log.resize(size, Vec::new());
+        }
+        converse(stream, connection, &shared)
     });
     (port, log)
 }
 
+fn file(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("server")
+        .join(name)
+}
+
+/// Serves as `serve` does, to clients that first ask to encrypt the connection.
+fn serve_encrypted() -> u16 {
+    let chain = CertificateDer::from_pem_file(file("server.pem")).unwrap();
+    let key = PrivateKeyDer::from_pem_file(file("server.key")).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![chain], key)
+        .unwrap();
+    config.alpn_protocols = vec![b"postgresql".to_vec()];
+    let config = Arc::new(config);
+    listen(move |mut stream, _| {
+        answer(&mut stream, b"S")?;
+        let connection = ServerConnection::new(config.clone()).unwrap();
+        let log = Log::new(Mutex::new(vec![Vec::new()]));
+        converse(StreamOwned::new(connection, stream), 0, &log)
+    })
+}
+
+/// Reads a client's request to encrypt, and answers.
+fn answer(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    assert_eq!(read_content(stream)?, [4, 210, 22, 47]);
+    stream.write_all(bytes)
+}
+
+/// Gives the answer, and is then silent until the client leaves.
+fn serve_answer(bytes: &'static [u8]) -> u16 {
+    listen(move |mut stream, _| {
+        answer(&mut stream, bytes)?;
+        std::io::copy(&mut stream, &mut std::io::sink()).map(|_| ())
+    })
+}
+
 /// Reads up to where the client waits for a reply. Returns the statement that it runs, which
 /// is empty for a sign of life, and its values.
-fn read_statement(stream: &mut TcpStream) -> std::io::Result<(String, Vec<Vec<u8>>)> {
+fn read_statement(stream: &mut impl Read) -> std::io::Result<(String, Vec<Vec<u8>>)> {
     let mut statement = String::new();
     let mut values = Vec::new();
     loop {
@@ -81,7 +141,7 @@ fn read_statement(stream: &mut TcpStream) -> std::io::Result<(String, Vec<Vec<u8
 }
 
 /// Asks for no password, and replies to each statement by what it is.
-fn converse(mut stream: TcpStream, connection: usize, log: &Log) -> std::io::Result<()> {
+fn converse(mut stream: impl Read + Write, connection: usize, log: &Log) -> std::io::Result<()> {
     read_content(&mut stream)?;
     stream.write_all(&[message(b'R', &[0; 4]), message(b'Z', b"I")].concat())?;
     let mut status = b'I';
@@ -179,11 +239,10 @@ fn transactions(log: &[Vec<String>]) -> Vec<String> {
     found
 }
 
-#[test]
-fn postgres_client_shares_and_replaces_connections() {
-    let (port, log) = serve();
+fn run(program: &str, arguments: &[String]) -> String {
     let ran = Command::new("faun")
-        .args(["run", "client.fn", "--", &port.to_string()])
+        .args(["run", program, "--"])
+        .args(arguments)
         .output()
         .unwrap();
     assert!(
@@ -191,6 +250,39 @@ fn postgres_client_shares_and_replaces_connections() {
         "{}",
         String::from_utf8_lossy(&ran.stderr)
     );
-    assert_eq!(String::from_utf8(ran.stdout).unwrap(), EXPECTED);
+    String::from_utf8(ran.stdout).unwrap()
+}
+
+#[test]
+fn postgres_client_shares_and_replaces_connections() {
+    let (port, log) = serve();
+    assert_eq!(run("client.fn", &[port.to_string()]), EXPECTED);
     assert_eq!(transactions(&log.lock().unwrap()), TRANSACTIONS);
+}
+
+#[test]
+fn postgres_client_sends_nothing_to_unproven_server() {
+    let root = std::fs::read_to_string(file("root.pem")).unwrap();
+    // One that does not encrypt, one that is silent, two whose messages are not encrypted,
+    // and one that says something else.
+    let others = [
+        &b"N"[..],
+        b"S",
+        b"SR\0\0\0\x08\0\0\0\0",
+        b"R\0\0\0\x08\0\0\0\0",
+    ]
+    .map(|bytes| serve_answer(bytes).to_string());
+    let arguments = [vec![root, serve_encrypted().to_string()], others.to_vec()].concat();
+    assert_eq!(
+        run("encrypted.fn", &arguments),
+        "\
+Ok(Ok([100000])) Ok(20)
+Error(EncryptionFailed(UntrustedCertificate(WrongName)))
+Error(EncryptionFailed(UntrustedCertificate(UnknownIssuer)))
+Error(EncryptionRefused)
+Error(TimedOut)
+Error(EncryptionFailed(UnexpectedMessage))
+Error(Disconnected(Malformed))
+"
+    );
 }

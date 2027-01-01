@@ -1,0 +1,51 @@
+# What a database client says of servers that it asks to encrypt the connection, one
+# line for each. The arguments are the certificate of the authority that it trusts, the
+# port of a server that encrypts, and the ports of others.
+
+package {uses: {postgres: "../src/postgres"}}
+
+import faun {Ip}
+import faun.host {Host, all!}
+import postgres {
+  with_database!, default_settings, Database, ServerName, Trust, Value.*
+}
+
+main!(host) -> (
+  words = host.args!().drop(1).try_map(Str.from_utf8).ok_or([])
+  words is [root, server, *others] else return host.exit!(2)
+  trust = Trust.from_pem(root).ok_or(Trust.none)
+  said = connect!(host, server, "localhost", trust, |db| (
+    sizes = db.query!("echo", [Text("a".repeat(100000))])
+      .map(|rows| rows.try_map(|row| row.text("value").map(.size())))
+    # Several connections at once.
+    counts = all!(List.range(20), |n| db.execute!("echo", [Integer(n.to_int())]))
+    "${sizes} ${counts.map(.sum())}"
+  ))
+  host.println!(said)
+  show_sign_in!(host, server, "example.org", trust)
+  show_sign_in!(host, server, "localhost", Trust.none)
+  others.each!(|port| show_sign_in!(host, port, "localhost", trust))
+  host.exit!(0)
+)
+
+show_sign_in! : (Host, Str, Str, Trust) => {}
+show_sign_in!(host, port, name, trust) -> (
+  said = connect!(host, port, name, trust, |db| (
+    done = db.execute!("echo", [])
+    "${done}"
+  ))
+  host.println!(said)
+)
+
+connect! : (Host, Str, Str, Trust, Database => Str) => Str
+connect!(host, port, text, trust, use!) -> (
+  ServerName.from_str(text) is Ok(name) else return "bad name"
+  settings = {
+    address: {ip: Ip.loopback, port: U16.from_str(port).ok_or(0)},
+    encryption: Encrypted({name, trust}),
+    connections: 2,
+    within: Duration.of_seconds(1),
+    *default_settings,
+  }
+  with_database!(host, settings, use!)
+)

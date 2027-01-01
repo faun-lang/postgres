@@ -12,6 +12,7 @@ export {
   read_values,
   read_server_error,
   read_mechanisms,
+  request_encryption,
   startup,
   first_proof,
   last_proof,
@@ -162,6 +163,12 @@ expect take_text([233, 97, 0]) == Ok(("?a", []))
 expect take_text([97]) == Error(Malformed)
 
 # ---- What a client sends
+
+# Asks, before anything else, whether the server encrypts the connection. The reply is
+# one byte, `S` if it does and `N` if not.
+request_encryption : List(U8)
+request_encryption = sized([4, 210, 22, 47])
+expect request_encryption == [0, 0, 0, 8, 4, 210, 22, 47]
 
 # Asks for a session. The dates, bytes and texts of its results are in the formats that
 # `Row` reads, whatever the server's settings are.

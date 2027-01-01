@@ -10,15 +10,18 @@ import faun.host {Host, Address, TcpStream, Shared, all!, both!, with_shared!}
 import message {ServerError, Status.*, terminate}
 import row {Row}
 import scram {Nonce}
+import tls {Failure: TlsFailure}
 import value {Value.*}
+import wire {Wire.*, Encryption, with_encryption!}
 
 export {Database, DatabaseSettings, default_settings, with_database!, QueryError}
 
-# Where a database is, who signs in to it and what a query may cost. At most
-# `connections` are open at once. A query has `within` to finish, with the wait for a
-# connection, and its result has at most `limit` bytes.
+# Where a database is, whether its connections are encrypted, who signs in to it and
+# what a query may cost. At most `connections` are open at once. A query has `within` to
+# finish, with the wait for a connection, and its result has at most `limit` bytes.
 DatabaseSettings = {
   address: Address,
+  encryption: Encryption,
   user: Str,
   password: Str,
   database: Str,
@@ -27,11 +30,12 @@ DatabaseSettings = {
   limit: Nat,
 }
 
-# The database `postgres` on this machine, as the user `postgres` without a password.
-# Ten connections, thirty seconds and 64 MiB.
+# The database `postgres` on this machine, as the user `postgres` without a password or
+# encryption. Ten connections, thirty seconds and 64 MiB.
 default_settings : DatabaseSettings
 default_settings = {
   address: {ip: Ip.loopback, port: 5432},
+  encryption: Unencrypted,
   user: "postgres",
   password: "",
   database: "postgres",
@@ -61,6 +65,11 @@ QueryError = [
   Closed,
   # The connection ended, or could not be made, for a reason of the protocol's.
   Disconnected(Failure),
+  # The server does not encrypt connections, though the settings ask for it.
+  EncryptionRefused,
+  # The server did not prove who it is, as with
+  # `EncryptionFailed(UntrustedCertificate(UnknownIssuer))`, or the encryption failed.
+  EncryptionFailed(TlsFailure),
   InvalidCredentials,
   NoEntropy,
   Refused,
@@ -220,6 +229,18 @@ expect ["INSERT 0 2", "UPDATE 3", "CREATE TABLE", ""].map(row_count) == [2, 3, 0
 #   host.exit!(0)
 # )
 # ```
+#
+# A server on another machine should encrypt its connections:
+#
+# ```faun
+# import postgres {DatabaseSettings, default_settings, ServerName, mozilla_trust}
+#
+# hosted : DatabaseSettings -> Result(DatabaseSettings, [Malformed])
+# hosted(settings) -> (
+#   name = ServerName.from_str("db.example.org")?
+#   Ok({encryption: Encrypted({name, trust: mozilla_trust}), *settings})
+# )
+# ```
 with_database! : (Host, DatabaseSettings, Database => r) => r
 with_database!(host, settings, use!) -> (
   (result, _) = with_shared!(empty_board, |board| (
@@ -230,7 +251,7 @@ with_database!(host, settings, use!) -> (
       ),
       |_| (
         _ = all!(List.range(settings.connections.max(1)), |_|
-          keep_connected!({host, settings, board})
+          keep_connected!({host, settings, board, wire: Plain})
         )
         Ok({})
       ),
@@ -247,7 +268,7 @@ never(error) -> Error(error)
 
 # ---- The connections
 
-Link = {host: Host, settings: DatabaseSettings, board: Shared(Board)}
+Link = {host: Host, settings: DatabaseSettings, board: Shared(Board), wire: Wire}
 
 # Opens a connection once there is more to do than the open ones can take, and another
 # after that has ended. Ends when it is told to stop.
@@ -257,15 +278,17 @@ keep_connected!(link) -> (
     waiting = board.requests.count(|request| request.use is Anyone)
     if waiting > board.ready then take(board, Anyone) else (board, Error(NotYet))
   ))?
-  {address, within, *} = link.settings
+  {address, encryption, within, *} = link.settings
   link.host.connections.open!(address, within) is (
     Ok(stream) then (
-      signed_in!(link, stream) is (
-        Ok(connection) then serve!(link, stream, connection, request)
-        Error(error) then lose!(link, request, error)
-      )
-      _ = link.host.monotonic_clock.finish_within!(Duration.of_seconds(1), |_|
-        stream.write!(terminate)
+      encryption is (
+        Unencrypted then use!(link, stream, request)
+        Encrypted(server) then (
+          used = with_encryption!(link.host, stream, within, server, |wire|
+            use!({wire, *link}, stream, request)
+          )
+          if used is Error(error) then lose!(link, request, error) else {}
+        )
       )
       _ = stream.close!()
       {}
@@ -273,6 +296,19 @@ keep_connected!(link) -> (
     Error(error) then lose!(link, request, error)
   )
   keep_connected!(link)
+)
+
+# Signs in, serves requests and says that the client leaves.
+use! : (Link, TcpStream, Request) => {}
+use!(link, stream, request) -> (
+  signed_in!(link, stream) is (
+    Ok(connection) then serve!(link, stream, connection, request)
+    Error(error) then lose!(link, request, error)
+  )
+  _ = link.host.monotonic_clock.finish_within!(Duration.of_seconds(1), |_|
+    link.wire.write_pieces!(stream, [terminate])
+  )
+  {}
 )
 
 signed_in! : (Link, TcpStream) => Result(Connection, QueryError)
@@ -416,24 +452,24 @@ finished! : (Link, TcpStream, Connection) =>
   Result((Connection, Result(Outcome, StatementError)), QueryError)
 finished!(link, stream, connection) ->
   link.host.monotonic_clock.within!(link.settings.within, |_|
-    exchange!(stream, connection)
+    exchange!(link.wire, stream, connection)
   )
 
 # Sends what the connection has to send, and reads until it has signed in or finished a
 # query.
-exchange! : (TcpStream, Connection) =>
+exchange! : (Wire, TcpStream, Connection) =>
   Result((Connection, Result(Outcome, StatementError)), _)
-exchange!(stream, connection) -> (
+exchange!(wire, stream, connection) -> (
   (sent, pieces) = connection.reply()
-  written = if pieces.is_empty() then Ok({}) else stream.write_pieces!(pieces)
+  written = if pieces.is_empty() then Ok({}) else wire.write_pieces!(stream, pieces)
   # A server that has closed the connection may have said why before.
   if written is Error(error) & !(error is (BrokenPipe | Reset)) return Error(error)
-  (heard, events) = stream.read_some!(65536)? is (
+  (heard, events) = wire.read_some!(stream, 65536)? is (
     Data(bytes) then sent.receive(bytes)
     End then sent.receive_end()
   )
   events is (
-    [] then exchange!(stream, heard)
+    [] then exchange!(wire, stream, heard)
     [Connected, *_] then Ok((heard, Ok({rows: [], command: ""})))
     [Finished(result), *_] then Ok((heard, result))
     [Failed(failure), *_] then Error(Disconnected(failure))
