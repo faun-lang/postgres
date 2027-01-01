@@ -22,7 +22,7 @@ expect Str.hex(hmac("Jefe".to_utf8(), "what do ya want for nothing?".to_utf8()))
 stretched : (List(U8), List(U8), Nat) -> List(U8)
 stretched(password, salt, rounds) -> (
   key = keyed(password)
-  first = authenticated(key, salt.concat([0, 0, 0, 1]))
+  first = authenticated(key, [*salt, 0, 0, 0, 1])
   more_rounds(key, rounds - 1, first, first)
 )
 expect Str.hex(stretched("password".to_utf8(), "salt".to_utf8(), 1))

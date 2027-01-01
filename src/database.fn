@@ -404,13 +404,7 @@ ran!(link, stream, connection, work) -> (
     Release then connection.run_script("rollback")
   )
   started is (
-    Ok(running) then (
-      (after, result) = finished!(link, stream, running)?
-      Ok((after, result is (
-        Ok(outcome) then Ok(outcome)
-        Error(error) then Error(error)
-      )))
-    )
+    Ok(running) then finished!(link, stream, running)
     Error(NotReady) then Error(Closed)
     Error(InvalidSql) then Ok((connection, Error(InvalidSql)))
     Error(TooManyValues) then Ok((connection, Error(TooManyValues)))
