@@ -4,6 +4,9 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[dependencies]
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+
 [[test]]
 name = "client"
 path = "client.rs"

@@ -1,8 +1,8 @@
 # postgres
 
 A PostgreSQL client for [Faun](https://github.com/faun-lang/faun), written in it down to
-the protocol, so a program needs nothing from its host but sockets, a clock and random
-bytes.
+the protocol and its encryption, so a program needs nothing from its host but sockets,
+clocks and random bytes.
 
 ```ruby
 settings = {user: "ada", password, database: "shop", *default_settings}
@@ -18,6 +18,22 @@ with_database!(host, settings, |db| (
 person : Row -> Result({id: Int, name: Str}, RowError)
 person(row) -> Ok({id: row.parse("id")?, name: row.text("name")?})
 ```
+
+A hosted database usually requires encryption, which is a setting:
+
+```ruby
+name = ServerName.from_str("db.example.org")?
+settings = {
+  address,
+  encryption: Encrypted({name, trust: mozilla_trust}),
+  user: "ada",
+  password,
+  *default_settings,
+}
+```
+
+`mozilla_trust` has the authorities that browsers trust. Some providers sign with an
+authority of their own and publish its certificate, which `Trust.from_pem` reads.
 
 The API and its `expect` examples are in [`src/`](src/postgres.fn).
 
@@ -46,6 +62,12 @@ The API and its `expect` examples are in [`src/`](src/postgres.fn).
 - **A password is only used for SCRAM-SHA-256,** PostgreSQL's default since version 14. It is
   never sent, and the server has to prove that it knows the password as well. A server that
   asks for the password itself, or for its MD5 digest, gives `UnsupportedSignIn`.
+- **Encryption is asked for or not, and never given up.** With `Encrypted`, a server that
+  does not encrypt gives `EncryptionRefused`, and one that does not prove its name gives
+  `EncryptionFailed`, both before it is told the user or a query. There is no setting that
+  encrypts without checking the certificate, since anyone on the network could then be the
+  server. The default is `Unencrypted`, as the default server is on this machine. The
+  [tls](https://github.com/faun-lang/tls) library does the encryption.
 - **A result has a limit in bytes and a query one in time,** both in `DatabaseSettings`.
 - **`Connection` is the protocol as a value.** It takes the bytes that arrived and returns
   events and the bytes to send, so its tests repeat a conversation that was recorded with
@@ -53,8 +75,11 @@ The API and its `expect` examples are in [`src/`](src/postgres.fn).
 
 ## Limits
 
-- Nothing is encrypted. The password stays secret, but anyone on the network between can
-  read and change the queries and the results.
+- With `Unencrypted`, the password stays secret, but anyone on the network between can read
+  and change the queries and the results.
+- Encryption needs a server with TLS 1.3, and has the
+  [limits](https://github.com/faun-lang/tls#limits) of the tls library, which has not been
+  audited. There are no client certificates.
 - There is no `COPY`, no `LISTEN` and no cursor. A result is returned whole.
 - A query that has taken too long is not cancelled. The server may go on with it after its
   connection is closed.
